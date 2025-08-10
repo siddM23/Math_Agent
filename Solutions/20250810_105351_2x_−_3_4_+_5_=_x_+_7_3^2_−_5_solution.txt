@@ -1,0 +1,12 @@
+Problem: 2x − 3/4 + 5 = x + 7/3^2 − 5
+Solved on: 2025-08-10T10:53:51.659094
+---
+
+- 2x − 3/4 + 5 = x + 7/3^2 − 5 -> Error: Single '}' encountered in format string...
+    - Evaluate 3^2 and simplify the fraction 7/9 -> 9 and 7/9
+    - Combine like terms on each side of the equation: 2x − 3/4 + 5 = x + 7/3^2 − 5 -> 3/4 + 5 = x + 7/9
+    - Move all x terms to one side of the equation: 2x − 3/4 + 5 = x + 7/3^2 − 5 -> 3/4 + 5 = x + 7/9
+    - Isolate x and solve of the equation: 2x − 3/4 + 5 = x + 7/3^2 − 5 -> 3/4 + 5 = x + 7/9
+
+---
+Final Answer: Error: Single '}' encountered in format string...

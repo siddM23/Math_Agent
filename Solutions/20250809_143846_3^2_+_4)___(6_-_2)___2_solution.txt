@@ -1,0 +1,14 @@
+Problem: 3^2 + 4) * (6 - 2) / 2
+Solved on: 2025-08-09T14:38:46.772751
+---
+
+- 3^2 + 4) * (6 - 2) / 2 -> 26
+    - Compute the exponent and addition inside the first parentheses: 3^2 + 4 = 9 + 4 = 13. -> 13
+        - Compute the exponent: 3^2 = 9. -> 3^2 = 9.
+        - Add the result to 4: 9 + 4 = 13. -> 9 + 4 = 13
+    - Compute the subtraction inside the second parentheses: 6 - 2 = 4. -> 6 - 2 = 4
+    - Multiply the results of the two parentheses: 13 * 4 = 52. -> 13 * 4 = 52
+    - Divide the product by 2: 52 / 2 = 26. -> 52 / 2 = 26.
+
+---
+Final Answer: 26

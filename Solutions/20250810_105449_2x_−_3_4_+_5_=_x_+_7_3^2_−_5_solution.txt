@@ -1,0 +1,13 @@
+Problem: 2x − 3/4 + 5 = x + 7/3^2 − 5
+Solved on: 2025-08-10T10:54:49.433798
+---
+
+- 2x − 3/4 + 5 = x + 7/3^2 − 5 -> Error: Single '}' encountered in format string...
+    - Evaluate the exponent: replace 7/3^2 with 7/9. -> 7/9
+    - Combine constants on each side: left side -3/4 + 5 = 17/4; right side -5 + 7/9 = -38/9. -> 17/4 = 17/4
+    - Move all x terms to one side: subtract x from both sides to obtain x + 17/4 = -38/9. -> x + 17/4 = -38/9
+    - Isolate x: subtract 17/4 from both sides to get x = -38/9 - 17/4. -> x = -38/9 - 17/4
+    - Simplify the right-hand side by finding a common denominator (36) and computing x = -152/36 - 153/36 = -305/36. -> x = -305/36
+
+---
+Final Answer: Error: Single '}' encountered in format string...

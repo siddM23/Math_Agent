@@ -1,0 +1,30 @@
+Problem: 2x−3/4
++5=
+x+7/3^2-5
+​
+Solved on: 2025-08-09T14:49:01.509466
+---
+
+- 2x−3/4
++5=
+x+7/3^2-5
+​ -> -305/36
+    - Combine the constants on the left side: 5 - 3/4 = 17/4, so the left side becomes 2x + 17/4. -> 17/4
+    - Combine the constants on the right side: 7/3^2 = 7/9, then 7/9 - 5 = -38/9, so the right side becomes x - 38/9. -> x - 38/9
+        - Evaluate the exponent: compute 3^2 = 9, then divide 7 by 9 to get 7/9. -> 7/9
+            - Compute the exponent 3^2 to obtain 9. -> 7/9
+            - Divide 7 by the result 9 to obtain the fraction 7/9. of the equation: Evaluate the exponent: compute 3^2 = 9, then divide 7 by 9 to get 7/9. -> 3^2 = 9
+        - Subtract 5 from the result: 7/9 - 5 = 7/9 - 45/9 = -38/9. -> -38/9
+            - Convert 5 to an equivalent fraction with denominator 9: 5 = 45/9.  Thus, 7/9 - 5 = 7/9 - 45/9. -> -38/9
+                - Convert 5 to an equivalent fraction with denominator 9 by multiplying numerator and denominator by 9: 5 = 45/9. -> 5 = 45/9
+                - Subtract the fractions: 7/9 - 45/9 = (7 - 45)/9 = -38/9. -> -38/9
+            - Subtract the fractions: 7/9 - 45/9 = -38/9. -> 7/9 - 45/9 = -38/9
+    - Subtract x from both sides to isolate the variable term: (2x - x) + 17/4 = -38/9, giving x + 17/4 = -38/9. -> x = -305/36
+    - Subtract 17/4 from both sides to solve for x: x = -38/9 - 17/4. -> -305/36
+    - Find a common denominator (36) and compute the difference: -38/9 = -152/36, 17/4 = 153/36, so x = (-152 - 153)/36 = -305/36. -> -305/36
+        - Determine a common denominator for the fractions -38/9 and 17/4, which is 36. -> -305/36
+        - Subtract the two fractions: (-152/36) - (153/36) = (-152 - 153)/36. -> (-152/36) - (153/36) = (-152 - 153)/36
+        - Simplify the numerator: -152 - 153 = -305, giving x = -305/36. -> -152 - 153 = -305
+
+---
+Final Answer: -305/36

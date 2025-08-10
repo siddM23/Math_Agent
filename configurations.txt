@@ -1,0 +1,44 @@
+
+Models being Used
+google/gemini-2.0-flash-001: 
+1.05M context
+$0.10/M input tokens
+$0.40/M output tokens
+
+openai/gpt-oss-20b:
+131K context
+$0.04/M input tokens
+$0.16/M output tokens
+
+mistralai/mistral-7b-instruct-v0.3:
+33K context
+$0.028/M input tokens
+$0.054/M output tokens
+
+mistralai/ministral-3b:
+33K context
+$0.04/M input tokens
+$0.04/M output tokens
+
+"""from openai import OpenAI
+
+client = OpenAI(
+  base_url="https://openrouter.ai/api/v1",
+  api_key="<OPENROUTER_API_KEY>",
+)
+
+completion = client.chat.completions.create(
+  extra_headers={
+    "HTTP-Referer": "<YOUR_SITE_URL>", # Optional. Site URL for rankings on openrouter.ai.
+    "X-Title": "<YOUR_SITE_NAME>", # Optional. Site title for rankings on openrouter.ai.
+  },
+  extra_body={},
+  model="mistralai/ministral-3b",
+  messages=[
+    {
+      "role": "user",
+      "content": "What is the meaning of life?"
+    }
+  ]
+)
+print(completion.choices[0].message.content)"""

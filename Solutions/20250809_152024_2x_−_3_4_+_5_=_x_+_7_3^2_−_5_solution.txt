@@ -1,0 +1,23 @@
+Problem: 2x − 3/4 + 5 = x + 7/3^2 − 5
+Solved on: 2025-08-09T15:20:24.304896
+---
+
+- 2x − 3/4 + 5 = x + 7/3^2 − 5 -> -305/36
+    - Evaluate the exponent: 3^2 = 9, so 7/3^2 becomes 7/9. -> 3^2 = 9
+    - Combine constant terms on each side: left side 5 − 3/4 = 17/4; right side 7/9 − 5 = −38/9. -> 17/4, -38/9
+        - Combine the constants on the left side: 5 − 3/4 = 17/4. -> 3/4 = 17/4
+        - Combine the constants on the right side: 7/9 − 5 = −38/9. -> 5 = 5
+    - Move the x‑term to one side: subtract x from both sides to get x + 17/4 = −38/9. -> 17/4
+    - Isolate x: subtract 17/4 from both sides to obtain x = −38/9 − 17/4 = −305/36. -> -305/36
+        - Subtract 17/4 from both sides of the equation to isolate yielding x = −38/9 − 17/4. -> =
+        - Compute the sum −38/9 − 17/4 by finding a common denominator and simplifying, resulting in x = −305/36. -> -305/36
+            - Determine the least common denominator of 9 and 4, which is 36. -> 36
+                - Factor 9 into prime factors: 9 = 3 × 3. -> 9 = 3
+                - Factor 4 into prime factors: 4 = 2 × 2. -> 4 = 2
+                - Take the highest power of each prime that appears in either factorization: 3² from 9 and 2² from 4. of the equation: 9 = 3 -> false
+                - Multiply these highest powers together to obtain the LCM: 3² × 2² = 9 × 4 = 36. -> 9
+            - Add the two fractions: (−152/36) + (−153/36) = (−152 − 153)/36 = −305/36. -> 153/36
+            - Thus the sum is x = −305/36. -> =
+
+---
+Final Answer: -305/36

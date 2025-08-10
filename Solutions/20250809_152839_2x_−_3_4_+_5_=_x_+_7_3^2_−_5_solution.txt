@@ -1,0 +1,12 @@
+Problem: 2x − 3/4 + 5 = x + 7/3^2 − 5
+Solved on: 2025-08-09T15:28:39.778830
+---
+
+- 2x − 3/4 + 5 = x + 7/3^2 − 5 -> 13/4
+    - Evaluate 3^2 and simplify the fraction 7/9 -> 3
+    - Combine like terms on each side of the equation: 2x − 3/4 + 5 = x + 7/3^2 − 5 -> 13/4
+    - Move all x terms to one side of the equation: 2x − 3/4 + 5 = x + 7/3^2 − 5 -> 13/4
+    - Isolate x and solve of the equation: 2x − 3/4 + 5 = x + 7/3^2 − 5 -> 13/4
+
+---
+Final Answer: 13/4

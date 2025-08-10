@@ -1,0 +1,8 @@
+Problem: 2x − 3/4 + 5 = x + 7/3^2 − 5
+Solved on: 2025-08-10T10:49:54.904547
+---
+
+- 2x − 3/4 + 5 = x + 7/3^2 − 5 -> Error: '\n    "task"'...
+
+---
+Final Answer: Error: '\n    "task"'...

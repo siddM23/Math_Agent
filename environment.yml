@@ -1,0 +1,11 @@
+name: ma
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pyside6
+  - pip
+  - pip:
+    - transformers
+    - torch
+    - openai

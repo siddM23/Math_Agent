@@ -1,0 +1,13 @@
+Problem: 2x − 3/4 + 5 = x + 7/3^2 − 5
+Solved on: 2025-08-10T10:56:43.699621
+---
+
+- 2x − 3/4 + 5 = x + 7/3^2 − 5 -> -305/36
+    - Evaluate the exponent and simplify the fraction: 3^2 = 9, so 7/3^2 becomes 7/9. -> 9 = 9
+    - Combine the constant terms on each side: LHS 5 − 3/4 = 17/4; RHS −5 + 7/9 = −38/9. -> 0 = 14/4
+    - Move the x‑term from the right side to the left by subtracting x from both sides: 2x − x + 17/4 = −38/9. -> 4.25
+    - Isolate x by subtracting 17/4 from both sides: x = −38/9 − 17/4. -> x =
+    - Combine the fractions on the right side to obtain the final value: x = −305/36. -> x =
+
+---
+Final Answer: -305/36

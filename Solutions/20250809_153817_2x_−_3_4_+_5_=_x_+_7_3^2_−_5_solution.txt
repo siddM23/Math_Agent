@@ -1,0 +1,13 @@
+Problem: 2x − 3/4 + 5 = x + 7/3^2 − 5
+Solved on: 2025-08-09T15:38:17.279225
+---
+
+- 2x − 3/4 + 5 = x + 7/3^2 − 5 -> -305/36
+    - Evaluate the exponent: 3^2 = 9, so the right side becomes x + 7/9 − 5. -> 3^2 = 9
+    - Simplify the constant terms on each side: 5 = 20/4, so the left side is 2x + 17/4; 5 = 45/9, so the right side is x − 38/9. -> 5 = 5
+    - Combine like terms: the equation is now 2x + 17/4 = x − 38/9. -> 17/4
+    - Move all x terms to one side: subtract x from both sides to get x + 17/4 = −38/9. -> 17/4
+    - Isolate x by subtracting 17/4 from both sides: x = −38/9 − 17/4, then find a common denominator and simplify to x = −305/36. -> =
+
+---
+Final Answer: -305/36
