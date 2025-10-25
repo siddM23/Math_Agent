@@ -1,18 +1,8 @@
-import sys
-import json
-import re
-import logging
-import datetime
-import time
-import requests
-from typing import Optional, List, Dict, Any
-from dataclasses import dataclass, field
 import os
-import json
-import datetime
-import re
-import requests
+import sys
 import logging
+import datetime
+from typing import Optional, List, Dict, Any, Union
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QTreeWidget, 
     QTreeWidgetItem, QPushButton, QComboBox, QLineEdit, QLabel, 
@@ -23,14 +13,16 @@ from PySide6.QtCore import Qt, QThread, Signal, QTimer, QMutex, QMutexLocker
 from PySide6.QtGui import QFont, QColor, QPen, QBrush, QPainter
 from dotenv import load_dotenv
 
-# Missing stdlib and third-party imports
-import os
-import sys
-import re
-import json
-import datetime
-import logging
-import requests
+from llm_client import LLMResult
+from math_engine import (
+    TaskNode,
+    LLMWorker,
+    MathTaskEngine,
+    AVAILABLE_MODELS,
+    MAX_DEPTH,
+    MAX_STEPS_PER_NODE,
+)
+from log_utils import configure_logging
 
 try:
     load_dotenv()
@@ -38,342 +30,16 @@ except Exception as e:
     # Ignore malformed .env entries instead of crashing the app
     print(f"Warning: .env parse error: {e}")
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('math_agent.log'),
-        logging.StreamHandler()
-    ]
-)
+# Configure logging once
+configure_logging()
 logger = logging.getLogger(__name__)
-
-# Dedicated transcript logger (JSONL)
 transcript_logger = logging.getLogger("transcript")
-transcript_logger.setLevel(logging.INFO)
-_transcript_handler = logging.FileHandler('llm_transcripts.jsonl', encoding='utf-8')
-_transcript_handler.setFormatter(logging.Formatter('%(message)s'))
-transcript_logger.addHandler(_transcript_handler)
-
-@dataclass
-class TaskNode:
-    """Enhanced TaskNode with tree structure and solving capabilities"""
-    description: str
-    is_atomic: bool = False
-    answer: Optional[str] = None
-    subtasks: Optional[List['TaskNode']] = None
-    parent: Optional['TaskNode'] = None
-    depth: int = 0
-    node_id: str = ""
-    # --- Added metadata for propagation/UX ---
-    current_expression: Optional[str] = None
-    history: List[str] = field(default_factory=list)
-    transformation_type: Optional[str] = None
-
-    def __post_init__(self):
-        if self.subtasks is None:
-            self.subtasks = []
-        # Ensure node_id for root
-        if not self.node_id:
-            self.node_id = ""
-        # Initialize current_expression from description if it looks like an equation
-        try:
-            if not self.current_expression and isinstance(self.description, str) and ('=' in self.description or any(ch in self.description for ch in '+-*/^')):
-                self.current_expression = self.description
-        except Exception:
-            pass
-        # Ensure history is a list
-        if self.history is None:
-            self.history = []
-
-    def add_subtask(self, subtask: 'TaskNode'):
-        if self.subtasks is None:
-            self.subtasks = []
-        subtask.parent = self
-        subtask.depth = self.depth + 1
-        self.subtasks.append(subtask)
-        # Assign hierarchical node_id based on order
-        parent_id = self.node_id or "root"
-        subtask.node_id = f"{parent_id}.{len(self.subtasks)}"
-
-    def is_solved(self) -> bool:
-        return self.answer is not None
-
-    def can_be_solved(self) -> bool:
-        if self.is_atomic:
-            return True
-        return bool(self.subtasks) and all(child.is_solved() for child in self.subtasks)
-
-    def get_unsolved_children(self) -> List['TaskNode']:
-        """Get all unsolved child nodes"""
-        return [child for child in self.subtasks if not child.is_solved()]
-
-    def solve_from_children(self) -> str:
-        """Combine answers from child nodes (fallback summarization)"""
-        if self.is_atomic:
-            return self.answer or ""
-        child_answers = [f"Step {i+1}: {child.answer}" for i, child in enumerate(self.subtasks) if child.answer]
-        return f"Combined result from {len(child_answers)} subtasks: [{'; '.join(child_answers)}]"
-
-# Enhanced prompt template for better JSON extraction
-DECOMPOSITION_PROMPT = """You are a world-class mathematician assistant who specializes in breaking down math problems into the smallest number of meaningful, non-trivial steps required to reach a solution.
-
-Before deciding if a task is atomic, you MUST first mentally solve the ENTIRE problem from start to finish.  
-- If more than ONE mathematical operation (arithmetic step, equation simplification, or formula application) is required anywhere in the solution chain, the task is NOT atomic.
-- Only if the ENTIRE problem can be solved with exactly ONE operation from start to final answer may it be marked atomic.
-
-RULES:
-- One operation = adding/subtracting the same quantity on both sides, OR multiplying/dividing both sides by the same non-zero number, OR applying a single formula/substitution.  
-- Operations that affect multiple terms (e.g., clearing fractions by multiplying by the LCM) still count as ONE operation only if it immediately yields the final answer.
-- If clearing denominators, moving terms, or combining like terms still leaves work to do, the task is NOT atomic.
-- Do not compress multiple operations into one step — each action that changes the equation's structure counts.
-- Always keep both sides visible in every step.
-- Do not isolate the target variable until the final atomic step in the chain.
-- Never mark a problem atomic if further simplification, rearrangement, or arithmetic is still needed after the first transformation.
-
-FORMAT:
-{{
-    "question": "<the problem or subtask>",
-    "is_atomic": true,
-    "decomposition": []
-}}
-OR
-{{
-    "question": "<the problem or subtask>",
-    "is_atomic": false,
-    "decomposition": [
-        {{ "step": 1, "description": "<subtask description>" }},
-        {{ "step": 2, "description": "<subtask description>" }}
-    ]
-}}
-
-Decompose this problem: {question}"""
-
-
-SOLVING_PROMPT = """You are a world-class mathematician. Solve this atomic mathematical task and respond ONLY with a JSON object (no markdown, no code fences).
-
-Constraints:
-- Solve only the single operation described in the task. Do not simplify further or solve the entire equation unless explicitly asked.
-- Keep both sides of the equation visible if applicable. Do not isolate the target variable unless the task explicitly requests it.
-
-{{
-    "task": "<the task description>",
-    "answer": "<equation or value>",
-    "explanation": "<brief explanation of how you got the answer>"
-}}
-
-Solve this atomic task: {task}"""
-
-COMBINING_PROMPT = """You are a world-class mathematician. Given the results from subtasks, combine them to solve the main problem.
-
-Main task: {main_task}
-Subtask results: {subtask_results}
-
-Respond ONLY with a JSON object (no markdown, no code fences):
-{{
-  "task": "<the main task>",
-  "answer": "<final numeric value or simplified expression>",
-  "explanation": "<how you combined the subtask results>"
-}}
-
-Constraints:
-- Do not re-solve from scratch. Do not introduce new operations. Use only the provided subtask answers to conclude the main task logically.
-"""
-
-MAX_RETRIES = 3
-MAX_DEPTH = 4
-MAX_STEPS_PER_NODE = 6
-
-# OpenRouter API Configuration
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1/chat/completions"
-
-# Model mapping for OpenRouter
-OPENROUTER_MODELS = {
-    "gemini-2.0-flash": "google/gemini-2.0-flash-001",
-    "gpt-oss-20b": "openai/gpt-oss-20b",
-    "mistral-3b": "mistralai/ministral-3b",
-    
-}
-
-class OpenRouterClient:
-    """Client for OpenRouter API calls"""
-    
-    def __init__(self, api_key: str):
-        self.api_key = api_key
-        self.session = requests.Session()
-        self.session.headers.update({
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/your-repo",  # Replace with your app URL
-            "X-Title": "Math Task Decomposer"
-        })
-    
-    def create_completion(self, model: str, messages: List[Dict], max_tokens: int = 1000, temperature: float = 0.1) -> str:
-        """Create a completion using OpenRouter API"""
-        payload = {
-            "model": model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "stream": False
-        }
-        try:
-            response = self.session.post(OPENROUTER_BASE_URL, json=payload, timeout=30)
-            response.raise_for_status()
-            data = response.json()
-            # Extract content from choices
-            if 'choices' in data and isinstance(data['choices'], list) and len(data['choices']) > 0:
-                choice = data['choices'][0]
-                # OpenRouter usually returns { message: { content } }
-                content = (
-                    (choice.get('message') or {}).get('content')
-                    or choice.get('text')
-                    or ""
-                )
-                if isinstance(content, list):
-                    # Some models can return array of parts; concatenate text parts
-                    content = "".join(part.get('text', '') if isinstance(part, dict) else str(part) for part in content)
-                if not isinstance(content, str):
-                    content = str(content)
-                return content
-            raise Exception("No choices returned from OpenRouter")
-        except requests.exceptions.RequestException as e:
-            raise Exception(f"OpenRouter API request failed: {str(e)}")
-        except json.JSONDecodeError as e:
-            raise Exception(f"Failed to parse OpenRouter response: {str(e)}")
-        except Exception as e:
-            raise Exception(f"OpenRouter API error: {str(e)}")
-
-class LLMWorker(QThread):
-    """Worker thread for LLM API calls"""
-    finished = Signal(str, str, str)  # task_type, question, response
-    error = Signal(str, str, str)  # task_type, question, error_msg
-
-    def __init__(self, task_type: str, question: str, model_id: str, api_key: str = "", subtask_results: str = ""):
-        super().__init__()
-        self.task_type = task_type  # "decompose", "solve_atomic", "combine"
-        self.question = question
-        self.model_id = model_id
-        self.api_key = api_key
-        self.subtask_results = subtask_results
-        self._stop_requested = False
-        
-    def run(self):
-        try:
-            if self._stop_requested:
-                return
-
-            # Generate appropriate prompt based on task type
-            if self.task_type == "decompose":
-                prompt = DECOMPOSITION_PROMPT.format(question=self.question)
-            elif self.task_type == "solve_atomic":
-                prompt = SOLVING_PROMPT.format(task=self.question)
-            elif self.task_type == "combine":
-                prompt = COMBINING_PROMPT.format(main_task=self.question, subtask_results=self.subtask_results)
-            else:
-                raise ValueError(f"Unknown task type: {self.task_type}")
-
-            # Log prompt to transcript (pre-call)
-            try:
-                transcript_logger.info(json.dumps({
-                    "ts": datetime.datetime.utcnow().isoformat() + "Z",
-                    "phase": self.task_type,
-                    "model": self.model_id,
-                    "prompt": prompt,
-                    "question": self.question,
-                    "subtask_results": self.subtask_results if self.task_type == "combine" else None
-                }, ensure_ascii=False))
-            except Exception:
-                pass
-
-            # Require API key (no mock path here)
-            if not self.api_key:
-                raise Exception("OpenRouter API key is required. Configure it in the app.")
-
-            # Use real OpenRouter API
-            response = self._call_openrouter_api(prompt)
-            
-            # Log response to transcript (post-call)
-            try:
-                transcript_logger.info(json.dumps({
-                    "ts": datetime.datetime.utcnow().isoformat() + "Z",
-                    "phase": self.task_type,
-                    "model": self.model_id,
-                    "response": response,
-                    "question": self.question
-                }, ensure_ascii=False))
-            except Exception:
-                pass
-            
-            if not self._stop_requested:
-                self.finished.emit(self.task_type, self.question, response)
-                
-        except Exception as e:
-            logger.error(f"LLM Worker Error for '{self.question}': {str(e)}")
-            if not self._stop_requested:
-                self.error.emit(self.task_type, self.question, str(e))
-
-    def _call_openrouter_api(self, prompt: str) -> str:
-        """Make actual API call to OpenRouter"""
-        try:
-            # Get OpenRouter model name
-            openrouter_model = OPENROUTER_MODELS.get(self.model_id, self.model_id)
-            
-            # Create OpenRouter client
-            client = OpenRouterClient(self.api_key)
-            
-            # Prepare messages
-            messages = [
-                {"role": "user", "content": prompt}
-            ]
-            
-            # Log the message payload as well
-            try:
-                transcript_logger.info(json.dumps({
-                    "ts": datetime.datetime.utcnow().isoformat() + "Z",
-                    "phase": f"{self.task_type}:payload",
-                    "model": openrouter_model,
-                    "messages": messages
-                }, ensure_ascii=False))
-            except Exception:
-                pass
-            
-            # Make API call
-            response = client.create_completion(
-                model=openrouter_model,
-                messages=messages,
-                max_tokens=1000,
-                temperature=0.1
-            )
-            
-            return response
-            
-        except Exception as e:
-            logger.error(f"OpenRouter API call failed: {str(e)}")
-            raise e
-
-    def _log_transcript(self, prompt: str, response: str):
-        """Log the prompt and response to the JSONL transcript file."""
-        try:
-            # Prepare log entry
-            entry = {
-                "prompt": prompt,
-                "response": response
-            }
-            # Log as JSON
-            transcript_logger.info(json.dumps(entry, ensure_ascii=False))
-        except Exception as e:
-            logger.error(f"Failed to log transcript: {str(e)}")
-
-    def stop(self):
-        self._stop_requested = True
 
 class APIKeyDialog(QDialog):
-    """Dialog for entering OpenRouter API key"""
+    """Dialog for entering OpenAI API key"""
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("OpenRouter API Configuration")
+        self.setWindowTitle("OpenAI API Configuration")
         self.setModal(True)
         self.resize(450, 200)
         
@@ -381,9 +47,9 @@ class APIKeyDialog(QDialog):
         
         # Instructions
         instructions = QLabel("""
-<b>OpenRouter API Key Required</b><br><br>
-This application requires an OpenRouter API key to function.<br>
-Get one at: <a href="https://openrouter.ai/keys">https://openrouter.ai/keys</a><br><br>
+<b>OpenAI API Key Required</b><br><br>
+This application requires an OpenAI API key to function.<br>
+Create one at: <a href="https://platform.openai.com/api-keys">https://platform.openai.com/api-keys</a><br><br>
 All operations (decomposition and solving) use real LLM calls.
         """)
         instructions.setWordWrap(True)
@@ -391,10 +57,10 @@ All operations (decomposition and solving) use real LLM calls.
         layout.addWidget(instructions)
         
         # API Key input
-        layout.addWidget(QLabel("OpenRouter API Key:"))
+        layout.addWidget(QLabel("OpenAI API Key:"))
         self.api_key_input = QLineEdit()
         self.api_key_input.setEchoMode(QLineEdit.Password)
-        self.api_key_input.setPlaceholderText("sk-or-...")
+        self.api_key_input.setPlaceholderText("sk-...")
         layout.addWidget(self.api_key_input)
         
         # Save checkbox
@@ -590,9 +256,8 @@ class DecomposerApp(QWidget):
         self.setMinimumSize(1000, 700)
         
         # Core data structures
+        self.engine = MathTaskEngine()
         self.task_tree: Optional[TaskNode] = None
-        self.workers: List[LLMWorker] = []
-        self.pending_decompositions: Dict[str, LLMWorker] = {}
         self.tree_items: Dict[str, QTreeWidgetItem] = {}  # node_id -> QTreeWidgetItem
         self.mutex = QMutex()
         self.graph_window: Optional[TreeGraphWindow] = None
@@ -603,13 +268,13 @@ class DecomposerApp(QWidget):
         
         self._setup_ui()
         # Load default API key from environment
-        env_key = os.environ.get("MATHSAGENT_API_KEY", "")
+        env_key = os.environ.get("MATHSAGENT_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
         if env_key:
             self.api_key = env_key
             self.api_configured = True
             self.api_status_label.setText("✓ Configured")
             self.api_status_label.setStyleSheet("color: green;")
-            self._log_debug("Loaded OpenRouter API key from environment variable")
+            self._log_debug("Loaded OpenAI API key from environment variable")
         self._connect_signals()
 
     def _setup_ui(self):
@@ -636,13 +301,8 @@ class DecomposerApp(QWidget):
         
         control_layout.addWidget(QLabel("Model:"))
         self.model_combo = QComboBox()
-        self.model_combo.addItems([
-            "gemini-2.0-flash",
-        "gpt-oss-20b",
-        "mistral-3b"
-    
-        ])
-        self.model_combo.setCurrentText("gemini-2.0-flash")
+        self.model_combo.addItems(list(AVAILABLE_MODELS.keys()))
+        self.model_combo.setCurrentText(next(iter(AVAILABLE_MODELS.keys())))
         control_layout.addWidget(self.model_combo)
         
         control_layout.addWidget(QLabel("Problem:"))
@@ -715,7 +375,7 @@ class DecomposerApp(QWidget):
         self.setLayout(main_layout)
     
     def configure_api(self):
-        """Configure OpenRouter API"""
+        """Configure OpenAI API"""
         dialog = APIKeyDialog(self)
         if dialog.exec() == QDialog.Accepted:
             api_key, save_session = dialog.get_api_key()
@@ -725,7 +385,7 @@ class DecomposerApp(QWidget):
                 self.api_configured = True
                 self.api_status_label.setText("✓ Configured")
                 self.api_status_label.setStyleSheet("color: green;")
-                self._log_debug("OpenRouter API key configured")
+                self._log_debug("OpenAI API key configured")
             else:
                 self.api_key = ""
                 self.api_configured = False
@@ -751,7 +411,7 @@ class DecomposerApp(QWidget):
         # Check if API is needed - now required for all operations
         if not self.api_configured or not self.api_key:
             reply = QMessageBox.question(self, "API Configuration Required", 
-                                       "This application requires an OpenRouter API key to function.\n\n"
+                                       "This application requires an OpenAI API key to function.\n\n"
                                        "Do you want to configure it now?",
                                        QMessageBox.Yes | QMessageBox.No)
             if reply == QMessageBox.Yes:
@@ -762,13 +422,14 @@ class DecomposerApp(QWidget):
                 return
         
         # Reset UI
+        self.engine = MathTaskEngine()
         self.tree.clear()
         self.debug_text.clear()
         self.tree_items.clear()
         self.stats_text.clear()
         
         # Create root task node
-        self.task_tree = TaskNode(description=problem, node_id="root")
+        self.task_tree = self.engine.create_root_task(problem)
         self.view_graph_btn.setEnabled(True)
         
         # Update UI
@@ -801,27 +462,27 @@ class DecomposerApp(QWidget):
         
         # Create and start worker for decomposition
         worker = LLMWorker("decompose", node.description, self.model_combo.currentText(), self.api_key)
-        worker.finished.connect(lambda task_type, q, resp: self._on_decomposition_finished(node, resp))
+        worker.finished.connect(lambda task_type, q, result: self._on_decomposition_finished(node, result))
         worker.error.connect(lambda task_type, q, err: self._on_decomposition_error(node, err))
         
-        self.workers.append(worker)
-        self.pending_decompositions[node.node_id] = worker
+        self.engine.workers.append(worker)
+        self.engine.pending_decompositions[node.node_id] = worker
         
         worker.start()
         self._log_debug(f"Started decomposition for node: {node.node_id}")
     
-    def _on_decomposition_finished(self, node: TaskNode, response: str):
+    def _on_decomposition_finished(self, node: TaskNode, response: LLMResult):
         """Handle completed decomposition"""
         with QMutexLocker(self.mutex):
             try:
                 # Clean up worker
-                if node.node_id in self.pending_decompositions:
-                    worker = self.pending_decompositions.pop(node.node_id)
-                    if worker in self.workers:
-                        self.workers.remove(worker)
+                if node.node_id in self.engine.pending_decompositions:
+                    worker = self.engine.pending_decompositions.pop(node.node_id)
+                    if worker in self.engine.workers:
+                        self.engine.workers.remove(worker)
                 
                 # Parse response
-                data = self._parse_llm_response(response)
+                data = self.engine.parse_llm_response(response)
                 node.is_atomic = data.get("is_atomic", True)
                 
                 if node.is_atomic:
@@ -830,7 +491,7 @@ class DecomposerApp(QWidget):
                 else:
                     # Add subtasks (apply filters & limits)
                     raw_decomposition = data.get("decomposition", [])
-                    filtered_steps = self._filter_decomposition_steps(node.description, raw_decomposition)
+                    filtered_steps = self.engine.filter_decomposition_steps(node.description, raw_decomposition)
 
                     # Enforce max steps per node
                     if len(filtered_steps) > MAX_STEPS_PER_NODE:
@@ -844,7 +505,7 @@ class DecomposerApp(QWidget):
                     else:
                         for step_data in filtered_steps:
                             raw_desc = step_data.get("description", f"Step {step_data.get('step', '?')}")
-                            desc = self._augment_with_context(raw_desc, node)
+                            desc = self.engine.augment_with_context(raw_desc, node)
                             subtask = TaskNode(description=desc)
                             node.add_subtask(subtask)
                             
@@ -866,6 +527,8 @@ class DecomposerApp(QWidget):
                 if self.graph_window and self.graph_window.isVisible():
                     self.graph_window.update_root(self.task_tree)
                 
+                self.task_tree = self.engine.task_tree
+
             except Exception as e:
                 self._log_debug(f"Error processing decomposition: {str(e)}")
                 self._on_decomposition_error(node, str(e))
@@ -874,10 +537,10 @@ class DecomposerApp(QWidget):
         """Handle decomposition error"""
         with QMutexLocker(self.mutex):
             # Clean up worker
-            if node.node_id in self.pending_decompositions:
-                worker = self.pending_decompositions.pop(node.node_id)
-                if worker in self.workers:
-                    self.workers.remove(worker)
+            if node.node_id in self.engine.pending_decompositions:
+                worker = self.engine.pending_decompositions.pop(node.node_id)
+                if worker in self.engine.workers:
+                    self.engine.workers.remove(worker)
             
             # Mark as atomic due to error
             node.is_atomic = True
@@ -890,9 +553,11 @@ class DecomposerApp(QWidget):
             if self.graph_window and self.graph_window.isVisible():
                 self.graph_window.update_root(self.task_tree)
 
+            self.task_tree = self.engine.task_tree
+
     def _check_decomposition_complete(self):
         """Check if decomposition is complete"""
-        if not self.pending_decompositions:
+        if not self.engine.pending_decompositions:
             self.decompose_btn.setText("🌳 Decompose")
             self.decompose_btn.setEnabled(True)
             self.solve_btn.setEnabled(True)
@@ -901,6 +566,7 @@ class DecomposerApp(QWidget):
             self.tree.expandAll()
             self._update_statistics()
             self._log_debug("✅ Decomposition complete!")
+        self.task_tree = self.engine.task_tree
     
     def start_solving(self):
         """Start the solving process (bottom-up)"""
@@ -915,11 +581,11 @@ class DecomposerApp(QWidget):
     
     def _solve_next_atomic_task(self):
         """Solve the next available atomic task"""
-        atomic_task = self._find_next_solvable_atomic_task(self.task_tree)
-        
+        atomic_task = self.engine.find_next_solvable_atomic_task(self.task_tree)
+
         if atomic_task is None:
             # No more atomic tasks - try to solve compound tasks
-            compound_task = self._find_next_solvable_compound_task(self.task_tree)
+            compound_task = self.engine.find_next_solvable_compound_task(self.task_tree)
             if compound_task:
                 self._solve_compound_task(compound_task)
                 # Note: _solve_compound_task now handles continuing the solving process
@@ -930,32 +596,6 @@ class DecomposerApp(QWidget):
             # Solve atomic task
             self._solve_atomic_task(atomic_task)
     
-    def _find_next_solvable_atomic_task(self, node: TaskNode) -> Optional[TaskNode]:
-        """Find the next atomic task that can be solved"""
-        if node.is_atomic and not node.is_solved():
-            return node
-        
-        for child in node.subtasks:
-            result = self._find_next_solvable_atomic_task(child)
-            if result:
-                return result
-        
-        return None
-    
-    def _find_next_solvable_compound_task(self, node: TaskNode) -> Optional[TaskNode]:
-        """Find the next compound task that can be solved (all children solved)"""
-        # Check children first (post-order)
-        for child in node.subtasks:
-            result = self._find_next_solvable_compound_task(child)
-            if result:
-                return result
-        
-        # Check this node
-        if not node.is_atomic and not node.is_solved() and node.can_be_solved():
-            return node
-        
-        return None
-    
     def _solve_atomic_task(self, task: TaskNode):
         """Solve an atomic task using LLM"""
         self._log_debug(f"🤖 LLM solving atomic task: {task.description}")
@@ -965,56 +605,70 @@ class DecomposerApp(QWidget):
             # If the description already embeds the current equation, don't add an extra context line
             question_for_model = task.description
         else:
-            ctx = self._get_equation_context(task)
-            question_for_model = task.description if not ctx else f"{task.description}\n\nApply this to: {ctx}"
-        
+            ctx = self.engine.get_equation_context(task)
+            question_for_model = task.description
+            context_lines: List[str] = []
+            history = getattr(task, "history", None) or []
+            if history:
+                context_lines.append("Relevant transformations so far:")
+                context_lines.extend(f"- {expr}" for expr in history if expr)
+            parent = task.parent
+            if parent:
+                sibling_info = []
+                for idx, sibling in enumerate(parent.subtasks):
+                    if sibling is task:
+                        break
+                    if sibling.answer:
+                        sibling_info.append(f"- Step {idx+1}: {sibling.answer}")
+                if sibling_info:
+                    context_lines.append("Prior sibling results:")
+                    context_lines.extend(sibling_info)
+            if ctx:
+                context_lines.append(f"Current equation context: {ctx}")
+            if context_lines:
+                question_for_model = f"{question_for_model}\n\nContext:\n" + "\n".join(context_lines)
+
         # Create worker for solving atomic task
         worker = LLMWorker("solve_atomic", question_for_model, self.model_combo.currentText(), self.api_key)
-        worker.finished.connect(lambda task_type, q, resp, w=worker: self._on_atomic_solve_finished_and_cleanup(task, resp, w))
+        worker.finished.connect(lambda task_type, q, result, w=worker: self._on_atomic_solve_finished_and_cleanup(task, result, w))
         worker.error.connect(lambda task_type, q, err, w=worker: self._on_atomic_solve_error_and_cleanup(task, err, w))
         
-        self.workers.append(worker)
+        self.engine.workers.append(worker)
         worker.start()
 
-    def _on_atomic_solve_finished_and_cleanup(self, task: TaskNode, response: str, worker: QThread):
+    def _on_atomic_solve_finished_and_cleanup(self, task: TaskNode, response: LLMResult, worker: QThread):
         self._on_atomic_solve_finished(task, response)
         self._remove_worker(worker)
 
     def _on_atomic_solve_error_and_cleanup(self, task: TaskNode, error: str, worker: QThread):
         self._on_atomic_solve_error(task, error)
         self._remove_worker(worker)
-    
+
+    def _remove_worker(self, worker: Optional[QThread]):
+        if worker and worker in self.engine.workers:
+            try:
+                self.engine.workers.remove(worker)
+            except ValueError:
+                pass
+
     # Handlers for atomic solve results
-    def _on_atomic_solve_finished(self, task: TaskNode, response: str):
+    def _on_atomic_solve_finished(self, task: TaskNode, response: LLMResult):
         """Handle completed atomic task solving."""
         try:
-            data = self._parse_llm_response(response)
-            answer = self._extract_answer(data, response)
+            data = self.engine.parse_llm_response(response)
+            answer = self.engine.extract_answer(data, response)
             task.answer = str(answer)
 
             # Update current expression/history on both the task and its parent (propagation)
             expr = task.answer.strip() if isinstance(task.answer, str) else ""
             parent = task.parent
             if expr and '=' in expr:
-                # Update parent context/history chain
-                if parent is not None:
-                    try:
-                        parent.current_expression = expr
-                        parent.history = (parent.history or []) + [expr]
-                    except Exception:
-                        pass
-                # Update task context/history derived from parent
-                try:
-                    inherited = (parent.history if parent else [])
-                    task.current_expression = expr
-                    task.history = list(inherited)
-                except Exception:
-                    pass
+                self.engine.update_history_after_solve(task, expr)
 
             # Scope/atomicity validation heuristic
             status_text = "Solved"
             try:
-                if self._check_atomic_scope_violation(task, expr):
+                if self.engine.check_atomic_scope_violation(task, expr):
                     status_text = "Solved (scope violation)"
                     self._log_debug(f"⚠️ Atomic scope violation suspected for '{task.description}' → '{expr}'")
             except Exception:
@@ -1028,7 +682,7 @@ class DecomposerApp(QWidget):
 
         # Dynamically rewrite subsequent sibling tasks with the updated equation
         try:
-            self._propagate_equation_to_next_siblings(task)
+            self.engine.propagate_equation_to_next_siblings(task)
         except Exception as e:
             self._log_debug(f"Propagation warning: {e}")
 
@@ -1075,13 +729,13 @@ class DecomposerApp(QWidget):
         
         # Create worker for combining subtask results
         worker = LLMWorker("combine", task.description, self.model_combo.currentText(), self.api_key, subtask_results_str)
-        worker.finished.connect(lambda task_type, q, resp: self._on_compound_solve_finished(task, resp))
+        worker.finished.connect(lambda task_type, q, result: self._on_compound_solve_finished(task, result))
         worker.error.connect(lambda task_type, q, err: self._on_compound_solve_error(task, err))
         
-        self.workers.append(worker)
+        self.engine.workers.append(worker)
         worker.start()
     
-    def _on_compound_solve_finished(self, task: TaskNode, response: str):
+    def _on_compound_solve_finished(self, task: TaskNode, response: LLMResult):
         """Handle completed compound task solving"""
         try:
             # Parse LLM response
@@ -1094,9 +748,9 @@ class DecomposerApp(QWidget):
             self._log_debug(f"✅ LLM solved compound: '{task.description}' = {answer}")
             
             # Clean up worker
-            worker = next((w for w in self.workers if hasattr(w, 'question') and w.question == task.description), None)
-            if worker and worker in self.workers:
-                self.workers.remove(worker)
+            worker = next((w for w in self.engine.workers if hasattr(w, 'question') and w.question == task.description), None)
+            if worker and worker in self.engine.workers:
+                self.engine.workers.remove(worker)
             
             # Continue solving after a short delay
             QTimer.singleShot(500, self._solve_next_atomic_task)
@@ -1111,9 +765,9 @@ class DecomposerApp(QWidget):
         self._log_debug(f"❌ Error solving compound task '{task.description}': {error}")
         
         # Clean up worker
-        worker = next((w for w in self.workers if hasattr(w, 'question') and w.question == task.description), None)
-        if worker and worker in self.workers:
-            self.workers.remove(worker)
+        worker = next((w for w in self.engine.workers if hasattr(w, 'question') and w.question == task.description), None)
+        if worker and worker in self.engine.workers:
+            self.engine.workers.remove(worker)
         
         # Continue solving after a short delay
         QTimer.singleShot(500, self._solve_next_atomic_task)
@@ -1134,15 +788,7 @@ class DecomposerApp(QWidget):
         self._update_statistics()
         # Render solved tree and final answer
         if self.task_tree:
-            def render_node(n, indent=0):
-                prefix = " " * (indent * 4)
-                line = f"{prefix}- {n.description}: {n.answer or ''}"
-                lines = [line]
-                for c in n.subtasks:
-                    lines.extend(render_node(c, indent+1))
-                return lines
-
-            tree_lines = render_node(self.task_tree)
+            tree_lines = self.engine.render_tree(self.task_tree)
             tree_lines.append(f"\nFinal Answer: {self.task_tree.answer or ''}")
             self.solved_tree_text.setPlainText("\n".join(tree_lines))
 
@@ -1159,6 +805,10 @@ class DecomposerApp(QWidget):
             item.setText(1, str(type_text))
             item.setText(2, str(node.answer) if node.answer is not None else "")
             item.setText(3, str(status_text))
+            dark_text = QColor(30, 30, 30)
+            item.setForeground(1, dark_text)
+            item.setForeground(2, dark_text)
+            item.setForeground(3, dark_text)
             
             # Color coding
             if node.is_solved():
@@ -1171,7 +821,7 @@ class DecomposerApp(QWidget):
         if not self.task_tree:
             return
         
-        stats = self._collect_tree_stats(self.task_tree)
+        stats = self.engine.collect_tree_stats(self.task_tree)
         stats_text = f"""📊 Tree Statistics:
 • Total nodes: {stats['total_nodes']}
 • Atomic tasks: {stats['atomic_tasks']}
@@ -1185,7 +835,7 @@ class DecomposerApp(QWidget):
 
         # Update solved tree view
         if self.task_tree:
-            lines = self._render_tree(self.task_tree)
+            lines = self.engine.render_tree(self.task_tree)
             lines.append("")
             lines.append(f"Final Answer: {self.task_tree.answer or ''}")
             self.solved_tree_text.setPlainText("\n".join(lines))
@@ -1194,159 +844,31 @@ class DecomposerApp(QWidget):
         if self.graph_window and self.graph_window.isVisible():
             self.graph_window.update_root(self.task_tree)
 
-    def _collect_tree_stats(self, node: TaskNode) -> Dict[str, Any]:
-        """Collect statistics about the tree"""
-        stats = {
-            'total_nodes': 0,
-            'atomic_tasks': 0,
-            'compound_tasks': 0,
-            'solved_nodes': 0,
-            'max_depth': node.depth
-        }
-        
-        def traverse(n: TaskNode):
-            stats['total_nodes'] += 1
-            stats['max_depth'] = max(stats['max_depth'], n.depth)
-            
-            if n.is_atomic:
-                stats['atomic_tasks'] += 1
-            else:
-                stats['compound_tasks'] += 1
-            
-            if n.is_solved():
-                stats['solved_nodes'] += 1
-            
-            for child in n.subtasks:
-                traverse(child)
-        
-        traverse(node)
-        
-        stats['completion_rate'] = (stats['solved_nodes'] / max(1, stats['total_nodes'])) * 100
-        return stats
-    
     def on_tree_item_double_clicked(self, item: QTreeWidgetItem, column: int):
         """Handle double-click on tree item"""
         # Find corresponding node
         node = None
         for node_id, tree_item in self.tree_items.items():
             if tree_item == item:
-                node = self._find_node_by_id(self.task_tree, node_id)
+                node = self.engine.find_node_by_id(self.task_tree, node_id)
                 break
         
         if node and node.is_atomic and not node.is_solved():
             self._solve_atomic_task(node)
     
-    def _find_node_by_id(self, root: TaskNode, target_id: str) -> Optional[TaskNode]:
-        """Find a node by its ID"""
-        if root.node_id == target_id:
-            return root
-        
-        for child in root.subtasks:
-            result = self._find_node_by_id(child, target_id)
-            if result:
-                return result
-        
-        return None
-    
-    def _parse_llm_response(self, response: str) -> Dict[str, Any]:
-        """Parse LLM response and extract JSON"""
-        try:
-            # Remove code blocks if present
-            response = response.strip()
-            if response.startswith('```json'):
-                response = response[7:]
-            if response.startswith('```'):
-                response = response[3:]
-            if response.endswith('```'):
-                response = response[:-3]
-            
-            response = response.strip()
-            
-            # Try to extract JSON object
-            if response.startswith('{') and response.endswith('}'):
-                return json.loads(response)
-            else:
-                # Find JSON in text
-                start = response.find('{')
-                end = response.rfind('}')
-                if start != -1 and end != -1:
-                    json_str = response[start:end+1]
-                    return json.loads(json_str)
-        
-        except Exception as e:
-            self._log_debug(f"JSON parsing error: {str(e)}")
-            self._log_debug(f"Raw response: {response[:200]}...")
-        
-        # Fallback - mark as atomic
-        return {"is_atomic": True, "decomposition": []}
+    def _parse_llm_response(self, response: Union[str, LLMResult]) -> Dict[str, Any]:
+        """Backwards-compatible shim that delegates to MathTaskEngine."""
+        return self.engine.parse_llm_response(response)
 
-    def _extract_answer(self, data: Dict[str, Any], raw_response: str = "") -> str:
-        """Extract an answer string from parsed JSON with fallbacks and synonyms."""
-        try:
-            for key in ("answer", "result", "solution", "value", "output", "equation", "resulting_equation"):
-                if key in data:
-                    v = data.get(key)
-                    if isinstance(v, (str, int, float)):
-                        s = str(v).strip()
-                        if s:
-                            return s
-            # Fallback: try to mine an equation/value from explanation or raw text
-            text = ""
-            expl = data.get("explanation")
-            if isinstance(expl, str):
-                text += expl + "\n"
-            if isinstance(raw_response, str):
-                text += raw_response
-            text = text.strip()
-            if text:
-                # Prefer an equation line containing '='
-                m = re.search(r'^[^\n]*\b=\b[^\n]*', text, re.MULTILINE)
-                if m:
-                    return m.group(0).strip()
-                # Pattern like x = 2
-                m = re.search(r'\b([A-Za-z][A-Za-z0-9_]*)\s*=\s*(-?\d+(?:\.\d+)?)\b', text)
-                if m:
-                    return f"{m.group(1)} = {m.group(2)}"
-                # Standalone numeric fallback
-                m = re.search(r'(?<![\w.])-?\d+(?:\.\d+)?', text)
-                if m:
-                    return m.group(0)
-        except Exception:
-            pass
-        return "No answer"
-
-    def _render_tree(self, node: TaskNode, indent: int = 0) -> List[str]:
-        """Render the decomposition tree as indented lines with answers."""
-        prefix = " " * (indent * 4)
-        line = f"{prefix}- {node.description}: {node.answer or ''}"
-        lines = [line]
-        for child in node.subtasks:
-            lines.extend(self._render_tree(child, indent + 1))
-        return lines
-
-    # --- Solution explanation export helpers ---
-    def _format_solution_explanation(self, node: TaskNode, indent: int = 0) -> List[str]:
-        """Produce an indented step list of descriptions (optionally annotate with answer/expression)."""
-        lines: List[str] = []
-        prefix = " " * (indent * 4)
-        annotation = ""
-        try:
-            if getattr(node, 'answer', None):
-                annotation = f" -> {node.answer}"
-            elif getattr(node, 'current_expression', None):
-                annotation = f" -> {node.current_expression}"
-        except Exception:
-            pass
-        lines.append(f"{prefix}{node.description}{annotation}")
-        for sub in getattr(node, 'subtasks', []) or []:
-            lines.extend(self._format_solution_explanation(sub, indent + 1))
-        return lines
+    def _extract_answer(self, data: Dict[str, Any], raw_response: Union[str, LLMResult, None] = "") -> str:
+        """Backwards-compatible shim that delegates to MathTaskEngine."""
+        return self.engine.extract_answer(data, raw_response)
 
     def _write_solution_explanation(self):
         """Persist solution explanation to logging/Solutions/<timestamp>_solution.txt."""
         if not self.task_tree:
             return
-        lines = self._format_solution_explanation(self.task_tree)
+        lines = self.engine.format_solution_explanation(self.task_tree)
         out_dir = os.path.join('logging', 'Solutions')
         os.makedirs(out_dir, exist_ok=True)
         ts = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -1367,97 +889,6 @@ class DecomposerApp(QWidget):
         except Exception as e:
             self._log_debug(f"Failed to save solution explanation: {e}")
 
-    # --- Decomposition filtering helpers ---
-    def _normalize(self, s: str) -> str:
-        """Normalize text for comparisons (lowercase, collapse whitespace)."""
-        try:
-            s = s.strip().lower()
-            # Remove leading numbering like "Step 1:", "1.", "(1)", "- "
-            s = re.sub(r'^\s*(step\s*\d+[:.)-]?\s*)', '', s)
-            s = re.sub(r'^\s*[-•]\s*', '', s)
-            s = re.sub(r'\s+', ' ', s)
-            return s
-        except Exception:
-            return s or ''
-
-    def _is_trivial_step(self, parent_desc: str, step_desc: str) -> bool:
-        """Heuristic to drop trivial/meta or redundant steps."""
-        p = self._normalize(parent_desc)
-        s = self._normalize(step_desc)
-        if not s or len(s) < 4:
-            return True
-        # Exact repetition of parent description
-        if s == p:
-            return True
-        # Obvious meta/trivial prefixes
-        trivial_prefixes = (
-            'identify ', 'locate ', 'parse ', 'read ', 'understand ', 'restate ', 'rewrite ',
-            'extract ', 'note ', 'clarify ', 'ensure ', 'check ', 'label ', 'list ', 'recognize ',
-            'find the lhs', 'find the rhs', 'left-hand side', 'right-hand side', 'lhs', 'rhs',
-            'state the problem', 'consider the problem', 'consider the question', 'given '
-        )
-        if s.startswith(trivial_prefixes):
-            return True
-        # Extremely generic non-actionable steps
-        generic_phrases = (
-            'analyze the problem', 'break down the problem', 'use logical reasoning',
-            'apply the appropriate formula', 'apply relevant formulas', 'set up the equation only'
-        )
-        for gp in generic_phrases:
-            if s == gp:
-                return True
-        return False
-
-    def _filter_decomposition_steps(self, parent_desc: str, raw_decomposition: Any) -> List[Dict[str, Any]]:
-        """Sanitize, deduplicate, and filter decomposition steps from the LLM."""
-        steps: List[Dict[str, Any]] = []
-
-        # Coerce incoming structure to a list of step dicts
-        raw_list: List[Any]
-        if isinstance(raw_decomposition, list):
-            raw_list = raw_decomposition
-        elif isinstance(raw_decomposition, dict):
-            # If dict like {"steps": [...]}
-            if 'steps' in raw_decomposition and isinstance(raw_decomposition['steps'], list):
-                raw_list = raw_decomposition['steps']
-            else:
-                # Take dict values as steps in order of key
-                raw_list = list(raw_decomposition.values())
-        elif isinstance(raw_decomposition, str):
-            # Split lines into candidate steps
-            raw_list = [x.strip() for x in raw_decomposition.splitlines() if x.strip()]
-        else:
-            raw_list = []
-
-        seen: set[str] = set()
-        step_no = 1
-        for item in raw_list:
-            # Extract description
-            desc = None
-            if isinstance(item, dict):
-                if 'description' in item and isinstance(item['description'], str):
-                    desc = item['description']
-                elif 'task' in item and isinstance(item['task'], str):
-                    desc = item['task']
-                elif 'step' in item and isinstance(item['step'], str):
-                    desc = item['step']
-            elif isinstance(item, str):
-                desc = item
-
-            if not desc:
-                continue
-            norm = self._normalize(desc)
-            if not norm:
-                continue
-            if self._is_trivial_step(parent_desc, norm):
-                continue
-            if norm in seen:
-                continue
-            seen.add(norm)
-            steps.append({"step": step_no, "description": desc.strip()})
-            step_no += 1
-
-        return steps
 
     def open_graph_view(self):
         """Open (or refresh) the tree graph viewer"""
@@ -1489,67 +920,8 @@ class DecomposerApp(QWidget):
             except Exception:
                 pass
 
-    def _get_equation_context(self, node: TaskNode) -> str:
-        """Find the nearest ancestor (including root) that contains an equation, preferring current_expression, then answers, then descriptions."""
-        curr = node
-        try:
-            while curr is not None:
-                if isinstance(curr.current_expression, str) and '=' in curr.current_expression:
-                    return curr.current_expression
-                if isinstance(curr.answer, str) and '=' in curr.answer:
-                    return curr.answer
-                if isinstance(curr.description, str) and '=' in curr.description:
-                    return curr.description
-                curr = curr.parent
-        except Exception:
-            pass
-        return ""
-
-    def _augment_with_context(self, desc: str, parent_node: TaskNode) -> str:
-        """Append explicit equation context to a subtask description when missing."""
-        try:
-            if not isinstance(desc, str):
-                return desc
-            if '=' in desc:
-                return desc
-            ctx = self._get_equation_context(parent_node)
-            if ctx:
-                # Avoid duplicating if already mentions 'of the equation'
-                if 'of the equation' in desc.lower():
-                    return desc
-                return f"{desc} of the equation: {ctx}"
-        except Exception:
-            pass
-        return desc
-
-    def _check_atomic_scope_violation(self, task: TaskNode, answer_expr: str) -> bool:
-        """Heuristic to detect when the atomic solver went beyond the described single operation.
-        Flags if the result isolates a variable while the step description indicates a basic operation.
-        """
-        try:
-            if not isinstance(answer_expr, str) or '=' not in answer_expr:
-                return False
-            desc = (task.description or "").lower()
-            ctx = self._get_equation_context(task)
-            # If the description explicitly asks to solve/isolate, it's allowed
-            if re.search(r'\b(solve for|isolate|find the value of)\b', desc):
-                return False
-            # Operation words typically used for single-step manipulations
-            if not re.search(r'\b(add|subtract|multiply|divide|simplify|expand|factor|combine like terms)\b', desc):
-                return False
-            # If answer isolates a single variable on LHS
-            if re.match(r'^\s*[A-Za-z][A-Za-z0-9_]*\s*=\s*.+$', answer_expr):
-                # If context wasn't already isolated, flag as violation
-                if not re.match(r'^\s*[A-Za-z][A-Za-z0-9_]*\s*=\s*.+$', ctx or '') and ('=' in (ctx or '')):
-                    return True
-            return False
-        except Exception:
-            return False
-        
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     window = DecomposerApp()
     window.show()
     sys.exit(app.exec())
-
-

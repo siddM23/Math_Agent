@@ -1,44 +1,21 @@
 
-Models being Used
-google/gemini-2.0-flash-001: 
-1.05M context
-$0.10/M input tokens
-$0.40/M output tokens
+Models in use (OpenAI Chat)
+- gpt-4o-mini — default fast reasoning model
+- o3-mini — compact reasoning-optimized model
 
-openai/gpt-oss-20b:
-131K context
-$0.04/M input tokens
-$0.16/M output tokens
+Configuration
+- Set `MATHSAGENT_API_KEY` (preferred) or `OPENAI_API_KEY` in `.env` or your shell before running the app.
+- The GUI surfaces the same key via the “Configure API” dialog for ad-hoc sessions.
 
-mistralai/mistral-7b-instruct-v0.3:
-33K context
-$0.028/M input tokens
-$0.054/M output tokens
+Example client usage
+```python
+from openai import OpenAI
 
-mistralai/ministral-3b:
-33K context
-$0.04/M input tokens
-$0.04/M output tokens
-
-"""from openai import OpenAI
-
-client = OpenAI(
-  base_url="https://openrouter.ai/api/v1",
-  api_key="<OPENROUTER_API_KEY>",
+client = OpenAI()
+response = client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[{"role": "user", "content": "Solve 2x + 4 = 8"}],
+    temperature=0.1,
 )
-
-completion = client.chat.completions.create(
-  extra_headers={
-    "HTTP-Referer": "<YOUR_SITE_URL>", # Optional. Site URL for rankings on openrouter.ai.
-    "X-Title": "<YOUR_SITE_NAME>", # Optional. Site title for rankings on openrouter.ai.
-  },
-  extra_body={},
-  model="mistralai/ministral-3b",
-  messages=[
-    {
-      "role": "user",
-      "content": "What is the meaning of life?"
-    }
-  ]
-)
-print(completion.choices[0].message.content)"""
+print(response.choices[0].message.content)
+```

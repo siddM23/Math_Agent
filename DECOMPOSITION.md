@@ -187,9 +187,9 @@ Overall decomposition completes when there are no pending worker threads (`pendi
 - Post-parse filtering removes meta-steps, duplicate steps, and redundant operations; semantic de-duplication (optional) removes near-duplicates.
 
 ## API & Models
-- Uses OpenRouter `POST /api/v1/chat/completions`.
-- Models mapped by key: `gemini-2.0-flash`, `gpt-oss-20b`, `mistral-3b` (see `OPENROUTER_MODELS`).
-- Requires an API key (configure via UI). The app also looks for `MATHSAGENT_API_KEY` in the environment.
+- Uses OpenAI Chat Completions via the official Python SDK (`openai` package).
+- Default small-model options: `gpt-4o-mini`, `o3-mini` (see `AVAILABLE_MODELS` in code).
+- Requires an API key (configure via UI). The app reads `MATHSAGENT_API_KEY` or `OPENAI_API_KEY` from the environment.
 
 ## Logging
 - Console and file: `math_agent.log` via Python `logging`.

@@ -2,30 +2,18 @@ import json
 import re
 import logging
 import datetime
-import time
-import requests
-from typing import Optional, List, Dict, Any
-from dataclasses import dataclass
+from typing import Optional, List, Dict, Any, Union
+from dataclasses import dataclass, field
 from PySide6.QtCore import QThread, Signal
-import os
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('math_agent.log'),
-        logging.StreamHandler()
-    ]
-)
+from llm_client import LLMClient, LLMResult
+from llm_roles import resolve_role_config
+from log_utils import configure_logging
+
+# Configure logging once
+configure_logging()
 logger = logging.getLogger(__name__)
-
-# Dedicated transcript logger (JSONL)
 transcript_logger = logging.getLogger("transcript")
-transcript_logger.setLevel(logging.INFO)
-_transcript_handler = logging.FileHandler('llm_transcripts.jsonl', encoding='utf-8')
-_transcript_handler.setFormatter(logging.Formatter('%(message)s'))
-transcript_logger.addHandler(_transcript_handler)
 
 @dataclass
 class TaskNode:
@@ -37,16 +25,33 @@ class TaskNode:
     parent: Optional['TaskNode'] = None
     depth: int = 0
     node_id: str = ""
+    current_expression: Optional[str] = None
+    history: List[str] = field(default_factory=list)
+    transformation_type: Optional[str] = None
     
     def __post_init__(self):
         if self.subtasks is None:
             self.subtasks = []
+        if not self.node_id:
+            self.node_id = ""
+        try:
+            if not self.current_expression and isinstance(self.description, str) and (
+                '=' in self.description or any(ch in self.description for ch in '+-*/^')
+            ):
+                self.current_expression = self.description
+        except Exception:
+            pass
+        if self.history is None:
+            self.history = []
     
     def add_subtask(self, subtask: 'TaskNode'):
         """Add a subtask and set parent relationship"""
+        if self.subtasks is None:
+            self.subtasks = []
         subtask.parent = self
         subtask.depth = self.depth + 1
-        subtask.node_id = f"{self.node_id}.{len(self.subtasks) + 1}" if self.node_id else str(len(self.subtasks) + 1)
+        parent_id = self.node_id or "root"
+        subtask.node_id = f"{parent_id}.{len(self.subtasks) + 1}"
         self.subtasks.append(subtask)
     
     def is_solved(self) -> bool:
@@ -74,51 +79,48 @@ class TaskNode:
 # Prompt templates
 DECOMPOSITION_PROMPT = """You are a world-class mathematician assistant who specializes in breaking down math problems into the smallest number of meaningful, non-trivial steps required to reach a solution.
 
+Before deciding if a task is atomic, you MUST first mentally solve the ENTIRE problem from start to finish.  
+- If more than ONE mathematical operation (arithmetic step, equation simplification, or formula application) is required anywhere in the solution chain, the task is NOT atomic.
+- Only if the ENTIRE problem can be solved with exactly ONE operation from start to final answer may it be marked atomic.
+
 RULES:
-- Only decompose a task if it requires multiple mathematical operations.
-- A task is atomic if it can be completed with a single mathematical operation, such as one arithmetic step, one equation simplification, or one formula application.
-- DO NOT create steps about parsing the question (e.g., "identify the LHS", "locate the equals sign", "extract variables").
-- Minimize the number of steps. Do not create subtasks unless absolutely necessary.
-- Ensure there are at most 6 decomposition steps per problem or subtask.
-- Preserve the full equation form at every step (retain both LHS and RHS). Do not isolate x (or the target variable) until the final step. Example: 2x + 4 = 8 → 2x = 4 is OK; x = 2 should only appear at the end.
-- When applying an operation, show it on both sides explicitly before simplifying (e.g., 2x + 4 = 8 → 2x + 4 - 4 = 8 - 4 → 2x = 4).
-- One operation per decomposition step. Break multi-operation transformations into separate atomic steps (first subtract, then divide, etc.).
-- Only apply algebraically equivalent transformations: add/subtract the same quantity on both sides; multiply/divide both sides by the same non-zero constant; avoid unjustified rearrangements or simplifications.
-- Each decomposition step must be strictly simpler than the previous, reducing complexity and moving toward solving for the variable (no repeating the same form).
-- Prefer transforming the left-hand side (LHS) first, unless there is a clear reason to simplify the right-hand side (e.g., obvious fraction reduction).
+- One operation = adding/subtracting the same quantity on both sides, OR multiplying/dividing both sides by the same non-zero number, OR applying a single formula/substitution.  
+- Operations that affect multiple terms (e.g., clearing fractions by multiplying by the LCM) still count as ONE operation only if it immediately yields the final answer.
+- If clearing denominators, moving terms, or combining like terms still leaves work to do, the task is NOT atomic.
+- Do not compress multiple operations into one step — each action that changes the equation's structure counts.
+- Always keep both sides visible in every step.
+- Do not isolate the target variable until the final atomic step in the chain.
+- Never mark a problem atomic if further simplification, rearrangement, or arithmetic is still needed after the first transformation.
 
-Respond ONLY with a valid JSON object:
-
-Format:
+FORMAT:
 {{
-  "question": "<the problem or subtask>",
-  "is_atomic": true,
-  "decomposition": []
+    "question": "<the problem or subtask>",
+    "is_atomic": true,
+    "decomposition": []
 }}
-
-Or for non-atomic:
+OR
 {{
-  "question": "<the problem or subtask>",
-  "is_atomic": false,
-  "decomposition": [
-    {{ "step": 1, "description": "<subtask description>" }},
-    {{ "step": 2, "description": "<subtask description>" }}
-  ]
+    "question": "<the problem or subtask>",
+    "is_atomic": false,
+    "decomposition": [
+        {{ "step": 1, "description": "<subtask description>" }},
+        {{ "step": 2, "description": "<subtask description>" }}
+    ]
 }}
 
 Decompose this problem: {question}"""
 
+
 SOLVING_PROMPT = """You are a world-class mathematician. Solve this atomic mathematical task and respond ONLY with a JSON object (no markdown, no code fences).
 
-Rules for the \"answer\" field:
-- If this is an algebraic manipulation step, set \"answer\" to the resulting equation/expression (e.g., \"2x = 4\" or \"x = 2\").
-- If it's a numeric computation, set \"answer\" to the computed value (e.g., \"15\").
-- Do not include words like \"Answer:\" or prose. Only the equation or value.
+Constraints:
+- Solve only the single operation described in the task. Do not simplify further or solve the entire equation unless explicitly asked.
+- Keep both sides of the equation visible if applicable. Do not isolate the target variable unless the task explicitly requests it.
 
 {{
-  "task": "<the task description>",
-  "answer": "<equation or value>",
-  "explanation": "<brief explanation of how you got the answer>"
+    "task": "<the task description>",
+    "answer": "<equation or value>",
+    "explanation": "<brief explanation of how you got the answer>"
 }}
 
 Solve this atomic task: {task}"""
@@ -133,66 +135,26 @@ Respond ONLY with a JSON object (no markdown, no code fences):
   "task": "<the main task>",
   "answer": "<final numeric value or simplified expression>",
   "explanation": "<how you combined the subtask results>"
-}}"""
+}}
+
+Constraints:
+- Do not re-solve from scratch. Do not introduce new operations. Use only the provided subtask answers to conclude the main task logically.
+"""
 
 # Constants
 MAX_RETRIES = 3
 MAX_DEPTH = 4
 MAX_STEPS_PER_NODE = 6
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1/chat/completions"
 
-# Model mapping for OpenRouter
-OPENROUTER_MODELS = {
-    "gemini-2.0-flash": "google/gemini-2.0-flash-001",
-    "gpt-oss-20b": "openai/gpt-oss-20b",
-    "mistral-3b": "mistralai/ministral-3b",
+# Model registry for OpenAI Chat Completions
+AVAILABLE_MODELS: Dict[str, str] = {
+    "gpt-4o-mini": "gpt-4o-mini",
+    "o3-mini": "o3-mini",
 }
-
-class OpenRouterClient:
-    """Client for OpenRouter API calls"""
-    
-    def __init__(self, api_key: str):
-        self.api_key = api_key
-        self.session = requests.Session()
-        self.session.headers.update({
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/your-repo",  # Replace with your app URL
-            "X-Title": "Math Task Decomposer"
-        })
-    
-    def create_completion(self, model: str, messages: List[Dict], max_tokens: int = 1000, temperature: float = 0.1) -> str:
-        """Create a completion using OpenRouter API"""
-        
-        payload = {
-            "model": model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "stream": False
-        }
-        
-        try:
-            response = self.session.post(OPENROUTER_BASE_URL, json=payload, timeout=30)
-            response.raise_for_status()
-            
-            data = response.json()
-            
-            if 'choices' in data and len(data['choices']) > 0:
-                return data['choices'][0]['message']['content'].strip()
-            else:
-                raise Exception(f"No choices in response: {data}")
-                
-        except requests.exceptions.RequestException as e:
-            raise Exception(f"OpenRouter API request failed: {str(e)}")
-        except json.JSONDecodeError as e:
-            raise Exception(f"Failed to parse OpenRouter response: {str(e)}")
-        except Exception as e:
-            raise Exception(f"OpenRouter API error: {str(e)}")
 
 class LLMWorker(QThread):
     """Worker thread for LLM API calls"""
-    finished = Signal(str, str, str)  # task_type, question, response
+    finished = Signal(str, str, object)  # task_type, question, result (LLMResult)
     error = Signal(str, str, str)  # task_type, question, error_msg
 
     def __init__(self, task_type: str, question: str, model_id: str, api_key: str = "", subtask_results: str = ""):
@@ -203,6 +165,7 @@ class LLMWorker(QThread):
         self.api_key = api_key
         self.subtask_results = subtask_results
         self._stop_requested = False
+        self._client: Optional[LLMClient] = None
         
     def run(self):
         try:
@@ -232,71 +195,51 @@ class LLMWorker(QThread):
             except Exception:
                 pass
 
-            # Check if using mock model (no API key required)
-            if self.model_id == "mock-model" or not self.api_key:
-                raise Exception("Mock model selected but real LLM API calls are required. Please configure OpenRouter API key and select a real model.")
-            else:
-                # Use real OpenRouter API
-                response = self._call_openrouter_api(prompt)
+            if not self.api_key:
+                raise Exception("OpenAI API key is required. Configure it in the app.")
+
+            if not self._client:
+                self._client = LLMClient(self.api_key)
+
+            model_name = AVAILABLE_MODELS.get(self.model_id, self.model_id)
+            config = resolve_role_config(self.task_type, model_name)
+            messages = [{"role": "user", "content": prompt}]
+
+            # Log the message payload as well
+            try:
+                transcript_logger.info(json.dumps({
+                    "ts": datetime.datetime.utcnow().isoformat() + "Z",
+                    "phase": f"{self.task_type}:payload",
+                    "model": config.model,
+                    "messages": messages
+                }, ensure_ascii=False))
+            except Exception:
+                pass
+
+            result = self._client.generate(messages=messages, config=config)
+            response_text = result.text
+            parsed_payload = result.parsed.model_dump() if result.parsed else None
             
             # Log response to transcript (post-call)
             try:
                 transcript_logger.info(json.dumps({
                     "ts": datetime.datetime.utcnow().isoformat() + "Z",
                     "phase": self.task_type,
-                    "model": self.model_id,
-                    "response": response,
+                    "model": config.model,
+                    "response": response_text,
+                    "parsed": parsed_payload,
                     "question": self.question
                 }, ensure_ascii=False))
             except Exception:
                 pass
             
             if not self._stop_requested:
-                self.finished.emit(self.task_type, self.question, response)
+                self.finished.emit(self.task_type, self.question, result)
                 
         except Exception as e:
             logger.error(f"LLM Worker Error for '{self.question}': {str(e)}")
             if not self._stop_requested:
                 self.error.emit(self.task_type, self.question, str(e))
-
-    def _call_openrouter_api(self, prompt: str) -> str:
-        """Make actual API call to OpenRouter"""
-        try:
-            # Get OpenRouter model name
-            openrouter_model = OPENROUTER_MODELS.get(self.model_id, self.model_id)
-            
-            # Create OpenRouter client
-            client = OpenRouterClient(self.api_key)
-            
-            # Prepare messages
-            messages = [
-                {"role": "user", "content": prompt}
-            ]
-            
-            # Log the message payload as well
-            try:
-                transcript_logger.info(json.dumps({
-                    "ts": datetime.datetime.utcnow().isoformat() + "Z",
-                    "phase": f"{self.task_type}:payload",
-                    "model": openrouter_model,
-                    "messages": messages
-                }, ensure_ascii=False))
-            except Exception:
-                pass
-            
-            # Make API call
-            response = client.create_completion(
-                model=openrouter_model,
-                messages=messages,
-                max_tokens=1000,
-                temperature=0.1
-            )
-            
-            return response
-            
-        except Exception as e:
-            logger.error(f"OpenRouter API call failed: {str(e)}")
-            raise e
 
     def stop(self):
         self._stop_requested = True
@@ -314,39 +257,47 @@ class MathTaskEngine:
         self.task_tree = TaskNode(description=problem, node_id="root")
         return self.task_tree
     
-    def parse_llm_response(self, response: str) -> Dict[str, Any]:
+    def parse_llm_response(self, response: Union[str, LLMResult]) -> Dict[str, Any]:
         """Parse LLM response and extract JSON"""
         try:
+            if isinstance(response, LLMResult):
+                if response.parsed is not None:
+                    return response.parsed.model_dump()
+                response_text = response.text
+            else:
+                response_text = response
+
             # Remove code blocks if present
-            response = response.strip()
-            if response.startswith('```json'):
-                response = response[7:]
-            if response.startswith('```'):
-                response = response[3:]
-            if response.endswith('```'):
-                response = response[:-3]
+            response_text = response_text.strip()
+            if response_text.startswith('```json'):
+                response_text = response_text[7:]
+            if response_text.startswith('```'):
+                response_text = response_text[3:]
+            if response_text.endswith('```'):
+                response_text = response_text[:-3]
             
-            response = response.strip()
+            response_text = response_text.strip()
             
             # Try to extract JSON object
-            if response.startswith('{') and response.endswith('}'):
-                return json.loads(response)
+            if response_text.startswith('{') and response_text.endswith('}'):
+                return json.loads(response_text)
             else:
                 # Find JSON in text
-                start = response.find('{')
-                end = response.rfind('}')
+                start = response_text.find('{')
+                end = response_text.rfind('}')
                 if start != -1 and end != -1:
-                    json_str = response[start:end+1]
+                    json_str = response_text[start:end+1]
                     return json.loads(json_str)
         
         except Exception as e:
             logger.debug(f"JSON parsing error: {str(e)}")
-            logger.debug(f"Raw response: {response[:200]}...")
+            snippet = response_text if 'response_text' in locals() else str(response)
+            logger.debug(f"Raw response: {snippet[:200]}...")
         
         # Fallback - mark as atomic
         return {"is_atomic": True, "decomposition": []}
 
-    def extract_answer(self, data: Dict[str, Any], raw_response: str = "") -> str:
+    def extract_answer(self, data: Dict[str, Any], raw_response: Union[str, LLMResult, None] = "") -> str:
         """Extract an answer string from parsed JSON with fallbacks and synonyms."""
         try:
             for key in ("answer", "result", "solution", "value", "output", "equation", "resulting_equation"):
@@ -357,29 +308,81 @@ class MathTaskEngine:
                         if s:
                             return s
             # Fallback: try to mine an equation/value from explanation or raw text
-            text = ""
-            expl = data.get("explanation")
-            if isinstance(expl, str):
-                text += expl + "\n"
-            if isinstance(raw_response, str):
-                text += raw_response
-            text = text.strip()
-            if text:
-                # Prefer an equation line containing '='
-                m = re.search(r'^[^\n]*\b=\b[^\n]*', text, re.MULTILINE)
-                if m:
-                    return m.group(0).strip()
-                # Pattern like x = 2
-                m = re.search(r'\b([A-Za-z][A-Za-z0-9_]*)\s*=\s*(-?\d+(?:\.\d+)?)\b', text)
-                if m:
-                    return f"{m.group(1)} = {m.group(2)}"
-                # Standalone numeric fallback
-                m = re.search(r'(?<![\w.])-?\d+(?:\.\d+)?', text)
-                if m:
-                    return m.group(0)
+            if isinstance(raw_response, LLMResult) and raw_response.parsed is not None:
+                parsed = raw_response.parsed
+                answer = getattr(parsed, "answer", None)
+                if isinstance(answer, str) and answer.strip():
+                    return answer.strip()
+            if isinstance(raw_response, LLMResult):
+                text = raw_response.text.strip()
+                if text:
+                    return text
+            elif isinstance(raw_response, str):
+                text = raw_response.strip()
+                if text:
+                    return text
         except Exception:
             pass
         return "No answer"
+
+    def update_history_after_solve(self, task: TaskNode, expr: str):
+        """Update current expression/history for the solved task and its ancestors."""
+        if not expr or '=' not in expr:
+            return
+        parent = task.parent
+        if parent is not None:
+            try:
+                parent.current_expression = expr
+                parent.history = (parent.history or []) + [expr]
+            except Exception:
+                pass
+        try:
+            inherited = (parent.history if parent else [])
+            task.current_expression = expr
+            task.history = list(inherited)
+        except Exception:
+            pass
+
+    def propagate_equation_to_next_siblings(self, task: TaskNode):
+        """Propagate the latest equation context to subsequent sibling tasks."""
+        parent = task.parent
+        if not parent or not parent.subtasks:
+            return
+        try:
+            siblings = parent.subtasks
+            seen_task = False
+            ctx = task.answer if isinstance(task.answer, str) and '=' in task.answer else parent.current_expression
+            if not ctx:
+                return
+            for sibling in siblings:
+                if sibling is task:
+                    seen_task = True
+                    continue
+                if not seen_task:
+                    continue
+                sibling.current_expression = ctx
+                if isinstance(sibling.description, str) and '=' not in sibling.description:
+                    sibling.description = self.augment_with_context(sibling.description, parent)
+        except Exception:
+            logger.debug("Propagation warning", exc_info=True)
+
+    def check_atomic_scope_violation(self, task: TaskNode, answer_expr: str) -> bool:
+        """Detect if the atomic solver applied more than one operation."""
+        try:
+            if not isinstance(answer_expr, str) or '=' not in answer_expr:
+                return False
+            desc = (task.description or "").lower()
+            ctx = self.get_equation_context(task)
+            if re.search(r'\b(solve for|isolate|find the value of)\b', desc):
+                return False
+            if not re.search(r'\b(add|subtract|multiply|divide|simplify|expand|factor|combine like terms)\b', desc):
+                return False
+            if re.match(r'^\s*[A-Za-z][A-Za-z0-9_]*\s*=\s*.+$', answer_expr):
+                if not re.match(r'^\s*[A-Za-z][A-Za-z0-9_]*\s*=\s*.+$', ctx or '') and ('=' in (ctx or '')):
+                    return True
+            return False
+        except Exception:
+            return False
 
     def find_next_solvable_atomic_task(self, node: TaskNode) -> Optional[TaskNode]:
         """Find the next atomic task that can be solved"""
@@ -456,6 +459,23 @@ class MathTaskEngine:
         lines = [line]
         for child in node.subtasks:
             lines.extend(self.render_tree(child, indent + 1))
+        return lines
+
+    def format_solution_explanation(self, node: TaskNode, indent: int = 0) -> List[str]:
+        """Produce an indented explanation suitable for export."""
+        lines: List[str] = []
+        prefix = " " * (indent * 4)
+        annotation = ""
+        try:
+            if node.answer:
+                annotation = f" -> {node.answer}"
+            elif node.current_expression:
+                annotation = f" -> {node.current_expression}"
+        except Exception:
+            pass
+        lines.append(f"{prefix}{node.description}{annotation}")
+        for child in getattr(node, 'subtasks', []) or []:
+            lines.extend(self.format_solution_explanation(child, indent + 1))
         return lines
 
     # --- Decomposition filtering helpers ---
@@ -555,6 +575,8 @@ class MathTaskEngine:
         curr = node
         try:
             while curr is not None:
+                if isinstance(curr.current_expression, str) and '=' in curr.current_expression:
+                    return curr.current_expression
                 if isinstance(curr.answer, str) and '=' in curr.answer:
                     return curr.answer
                 if isinstance(curr.description, str) and '=' in curr.description:
@@ -570,6 +592,17 @@ class MathTaskEngine:
             if not isinstance(desc, str):
                 return desc
             if '=' in desc:
+                return desc
+            lower = desc.lower()
+            keywords = (
+                "equation",
+                "both sides",
+                "lhs",
+                "rhs",
+                "balance",
+                "maintain equality",
+            )
+            if not any(k in lower for k in keywords):
                 return desc
             ctx = self.get_equation_context(parent_node)
             if ctx:

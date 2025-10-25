@@ -1,0 +1,6 @@
+transformers
+torch
+openai
+pydantic
+pyside6
+dotenv
